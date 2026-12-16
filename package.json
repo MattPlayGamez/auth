@@ -4,6 +4,9 @@
   "description": "A full fledged authentication system...",
   "type": "commonjs",
   "main": "file.js",
+  "engines": {
+    "node": ">=20.19.0"
+  },
   "scripts": {
     "start": "node test/test.js",
     "test": "npx jest --forceExit *.test.js"
