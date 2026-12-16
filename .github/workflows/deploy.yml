@@ -1,53 +1,51 @@
-name: Tests (main) & Deployment
+name: Publish to npm
 
+# Publishes seamless-auth only when you deliberately release:
+# - push a version tag (e.g. v4.2.8), or
+# - run this workflow manually from the Actions tab.
+# It no longer runs (and fails) on every push to main.
 on:
   push:
-    branches:
-      - main
-  pull_request:
-    types:
-      - closed  # Detects merged PRs
+    tags:
+      - "v*"
+  workflow_dispatch:
 
 env:
   MONGODB_CONNECTION_STRING: ${{ secrets.MONGODB_STRING }}
 
 jobs:
-  test-ubuntu-node-18:
+  test:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: [20.x, 22.x]
     steps:
       - uses: actions/checkout@v4
-      - name: Use Node.js 18.x
+      - name: Use Node.js ${{ matrix.node-version }}
         uses: actions/setup-node@v4
         with:
-          node-version: 18.x
+          node-version: ${{ matrix.node-version }}
       - run: npm ci
-      - run: npm install jest npm install --save-dev @babel/preset-env @babel/core babel-jest
+      - run: npx jest --forceExit memory.test.js
+      - run: npx jest --forceExit file.test.js
       - run: npx jest --forceExit mongodb.test.js
 
-  # (Other test jobs remain unchanged)
-
   deploy:
-    needs: test-macos-node-22
+    needs: test
     runs-on: ubuntu-latest
-    if: >
-      github.event_name == 'push' || 
-      (github.event_name == 'pull_request' && github.event.pull_request.merged == true && github.event.pull_request.base.ref == 'main')
     permissions:
       contents: read
       id-token: write
     steps:
       - uses: actions/checkout@v4
-
-      # Setup Node.js environment
-      - uses: actions/setup-node@v4
+      - name: Use Node.js 22.x
+        uses: actions/setup-node@v4
         with:
           node-version: "22.x"
           registry-url: "https://registry.npmjs.org"
-
-      # Install dependencies
-      - run: npm install
-
-      # Publish to npm if tests pass
+      - run: npm ci
+      # Check the secret name: this expects an npm automation token
+      # stored as the NPM_TOKEN repository secret.
       - run: npm publish --provenance --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
