@@ -220,3 +220,11 @@ Contributions are welcome! Please open an issue or submit a pull request.
 ## Support
 
 For questions or support, please open an issue on the GitHub repository.
+## Security notes
+
+- **Always set a long, random JWT secret** (32+ bytes) — the default is `"changeme"` and the library warns when it is still in use:
+  `new Authenticator({ jwtSecret: process.env.JWT_SECRET })` (file/memory) or as third argument for MongoDB. Setting `auth.JWT_SECRET_KEY` after construction still works.
+- File storage: pass `new Authenticator({ dbFilePath, dbPassword })` so the DB is loaded with your password from the start. The file is AES-256-GCM encrypted (authenticated), written atomically, and chmodded `0600` where supported. Legacy AES-256-CTR files are still readable and are upgraded on the next save.
+- Login returns the same generic `"Invalid credentials"` for unknown users and wrong passwords (with a dummy bcrypt compare for timing), accounts lock after `maxLoginAttempts` failed password **or** 2FA attempts, and returned user objects no longer contain the password hash, 2FA secret, or email sign-in code.
+- Email sign-in codes are stored hashed (SHA-256), expire after 15 minutes by default (`emailCodeTtlMs` option), and are single-use.
+- MongoDB schema: also include `jwt_version: { type: Number, default: 1 }` and `emailCodeExpiresAt: { type: Number, default: null }`.

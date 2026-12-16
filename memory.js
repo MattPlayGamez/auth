@@ -1,17 +1,33 @@
 // Local file is not written to disk
 const bcrypt = require('bcrypt')
 const jwt = require('jsonwebtoken')
-const uuid = require('uuid')
 const speakeasy = require('speakeasy')
 const QRCode = require('qrcode')
 const Crypto = require('node:crypto')
+
+const PROTECTED_FIELDS = new Set(['_id','password','secret2FA','emailCode','emailCodeExpiresAt','locked','loginAttempts','jwt_version','wants2FA','qrCode','__proto__','constructor','prototype']);
+// Precomputed bcrypt hash (cost 12) compared against for unknown users so
+// login timing does not reveal whether an account exists.
+const DUMMY_PASSWORD_HASH = '$2b$12$TGj6BAvQcbwojT6vYqI9eO0z43/whnbqlFtHwDzOvkp8R7fcnDk8O';
+function sanitizeUser(user, { includeSecret = false } = {}) {
+    if (!user) return user;
+    const copy = { ...(typeof user.toObject === 'function' ? user.toObject() : user) };
+    delete copy.password;
+    delete copy.emailCode;
+    delete copy.emailCodeExpiresAt;
+    if (!includeSecret) { delete copy.secret2FA; delete copy.qrCode; }
+    return copy;
+}
+function hashEmailCode(code) {
+    return Crypto.createHash('sha256').update(String(code)).digest('hex');
+}
 
 
 
 class Authenticator {
 
 
-    constructor() {
+    constructor(options = {}) {
         this.QR_LABEL = "Authenticator";
         this.rounds = 12;
         this.JWT_SECRET_KEY = "changeme";
@@ -31,6 +47,10 @@ class Authenticator {
         this.PASSWORD_IS_REQUIRED = "Password is required"
         this.INVALID_CREDENTIALS_TEXT = "Invalid credentials"
         this.ALLOW_DB_DUMP = false // Allowing DB Dumping is disabled by default can be enabled by setting ALLOW_DB_DUMP to true after initializing your class
+        this.EMAIL_CODE_TTL_MS = options.emailCodeTtlMs ?? 15 * 60 * 1000;
+        if (options.jwtSecret) this.JWT_SECRET_KEY = options.jwtSecret;
+        if (options.rounds) this.rounds = options.rounds;
+        if (this.JWT_SECRET_KEY === 'changeme') console.warn('[seamless-auth] WARNING: JWT_SECRET_KEY is still the default \"changeme\" - set a long random secret before production use.');
 
 
     }
@@ -55,40 +75,38 @@ class Authenticator {
      */
     async register(userObject) {
         try {
-            if (!userObject.loginAttempts) userObject.loginAttempts = 0
-            if (!userObject.locked) userObject.locked = false
-            if (!userObject._id) userObject._id = uuid.v4()
-            userObject.locked = false
-            userObject.emailCode = null
-            let returnedUser = userObject
-
-            const hash = await bcrypt.hash(userObject.password, this.rounds);
-            if (userObject.wants2FA) {
-                const secret = speakeasy.generateSecret({ name: this.QR_LABEL });
-                const otpauth_url = speakeasy.otpauthURL({
-                    secret: secret.base32,
-                    label: this.QR_LABEL,
-                    encoding: this.OTP_ENCODING
-                });
-                const qrCode = await QRCode.toDataURL(otpauth_url);
-                userObject.secret2FA = secret.base32;
-                returnedUser.qrCode = qrCode;
-            }
-            returnedUser.password = hash;
-            userObject.password = hash;
-            userObject.jwt_version = 1
-
-            if (!userObject.username) return this.USERNAME_IS_REQUIRED
-
+            if (!userObject || typeof userObject.username !== 'string' || !userObject.username) return this.USERNAME_IS_REQUIRED
+            if (typeof userObject.password !== 'string' || !userObject.password) return this.PASSWORD_IS_REQUIRED
             if (this.users.find(u => u.username === userObject.username)) return this.USERNAME_ALREADY_EXISTS_TEXT
-            if (this.users.find(u => u.email === userObject.email)) return this.EMAIL_ALREADY_EXISTS_TEXT
-            this.users.push(userObject);
-            return returnedUser;
+            if (userObject.email && this.users.find(u => u.email === userObject.email)) return this.EMAIL_ALREADY_EXISTS_TEXT
+            const { password, wants2FA, ...rest } = userObject;
+            const safeRest = Object.fromEntries(Object.entries(rest).filter(([k]) => !PROTECTED_FIELDS.has(k)));
+            const user = {
+                ...safeRest,
+                _id: Crypto.randomUUID(),
+                wants2FA: !!wants2FA,
+                loginAttempts: 0,
+                locked: false,
+                emailCode: null,
+                emailCodeExpiresAt: null,
+                jwt_version: 1,
+                password: await bcrypt.hash(password, this.rounds),
+            };
+            let qrCode;
+            if (user.wants2FA) {
+                const secret = speakeasy.generateSecret({ name: this.QR_LABEL });
+                user.secret2FA = secret.base32;
+                const otpauth_url = speakeasy.otpauthURL({ secret: secret.base32, label: this.QR_LABEL, encoding: this.OTP_ENCODING });
+                qrCode = await QRCode.toDataURL(otpauth_url);
+            }
+            this.users.push(user);
+            const returned = sanitizeUser(user, { includeSecret: true });
+            if (qrCode) returned.qrCode = qrCode;
+            return returned;
         } catch (err) {
             console.error(err)
             return undefined
         }
-
     }
 
     /**
@@ -101,45 +119,44 @@ class Authenticator {
      */
     async login(username, password, twoFactorCode) {
         try {
+            if (typeof username !== 'string' || !username) return this.USERNAME_IS_REQUIRED
+            if (typeof password !== 'string' || !password) return this.PASSWORD_IS_REQUIRED
             const account = this.users.find(u => u.username === username);
+            if (!account) {
+                await bcrypt.compare(password, DUMMY_PASSWORD_HASH);
+                return this.INVALID_CREDENTIALS_TEXT
+            }
             if (account.locked) return this.LOCKED_TEXT
-            if (!username) return this.USERNAME_IS_REQUIRED
-            if (!password) return this.PASSWORD_IS_REQUIRED
-
-
             const result = await bcrypt.compare(password, account.password);
-
             if (!result) {
-                if (account.loginAttempts >= this.maxLoginAttempts) {
+                const attempts = (account.loginAttempts || 0) + 1;
+                await this.changeLoginAttempts(account._id, attempts)
+                if (attempts >= this.maxLoginAttempts) {
                     await this.lockUser(account._id)
                     return this.LOCKED_TEXT
-                } else {
-                    await this.changeLoginAttempts(account._id, account.loginAttempts + 1)
-                    return this.INVALID_CREDENTIALS_TEXT
                 }
+                return this.INVALID_CREDENTIALS_TEXT
             }
-            if (account) {
-                if (account.locked) return this.LOCKED_TEXT
-                if (account.wants2FA) {
-                    if (twoFactorCode === undefined) {
-                        return this.INVALID_2FA_CODE_TEXT
+            if (account.wants2FA) {
+                const verified = twoFactorCode !== undefined && twoFactorCode !== null && speakeasy.totp.verify({
+                    secret: account.secret2FA,
+                    encoding: this.OTP_ENCODING,
+                    token: String(twoFactorCode),
+                    window: this.OTP_WINDOW
+                });
+                if (!verified) {
+                    const attempts = (account.loginAttempts || 0) + 1;
+                    await this.changeLoginAttempts(account._id, attempts)
+                    if (attempts >= this.maxLoginAttempts) {
+                        await this.lockUser(account._id)
+                        return this.LOCKED_TEXT
                     }
-
-
-                    const verified = speakeasy.totp.verify({
-                        secret: account.secret2FA,
-                        encoding: this.OTP_ENCODING,
-                        token: twoFactorCode,
-                        window: this.OTP_WINDOW
-                    });
-                    if (!verified) return this.INVALID_2FA_CODE_TEXT;
-
+                    return this.INVALID_2FA_CODE_TEXT;
                 }
-                const jwt_token = jwt.sign({ _id: account._id, version: account.jwt_version }, this.JWT_SECRET_KEY, this.JWT_OPTIONS);
-                await this.changeLoginAttempts(account._id, 0)
-
-                return { ...account, jwt_token };
             }
+            const jwt_token = jwt.sign({ _id: account._id, version: account.jwt_version }, this.JWT_SECRET_KEY, { ...this.JWT_OPTIONS, algorithm: 'HS256' });
+            await this.changeLoginAttempts(account._id, 0)
+            return { ...sanitizeUser(account), jwt_token };
         } catch (err) {
             console.error(err)
             return undefined
@@ -153,18 +170,15 @@ class Authenticator {
      */
     async registerEmailSignin(email) {
         try {
-            let emailCode = Crypto.randomUUID()
-
+            if (typeof email !== 'string' || !email) return null;
             const user = this.users.find(u => u.email === email);
             if (!user) return null;
-            if (user.locked) return this.lockedText;
-            const userIndex = this.users.findIndex(u => u.email === email);
-            if (userIndex !== -1) {
-                this.users[userIndex].emailCode = emailCode;
-            }
+            if (user.locked) return this.LOCKED_TEXT;
+            const emailCode = Crypto.randomUUID()
+            user.emailCode = hashEmailCode(emailCode);
+            user.emailCodeExpiresAt = Date.now() + this.EMAIL_CODE_TTL_MS;
             this.users.push()
             return emailCode;
-
         } catch (error) {
             console.error(error)
             return undefined
@@ -178,16 +192,17 @@ class Authenticator {
      */
     async verifyEmailSignin(emailCode) {
         try {
-            if (emailCode === null) return null
-            const user = await this.users.find(user => user.emailCode === emailCode);
+            if (typeof emailCode !== 'string' || !emailCode) return null
+            const hashed = hashEmailCode(emailCode);
+            const user = this.users.find(u => u.emailCode && Crypto.timingSafeEqual(Buffer.from(u.emailCode), Buffer.from(hashed)));
             if (!user) return null;
-            const userIndex = this.users.findIndex(u => u.emailCode === emailCode);
-            if (userIndex !== -1) {
-                this.users[userIndex].emailCode = null;
-            }
-            const jwt_token = jwt.sign({ _id: user._id, version: user.jwt_version }, this.JWT_SECRET_KEY, this.JWT_OPTIONS);
+            const expired = user.emailCodeExpiresAt && Date.now() > user.emailCodeExpiresAt;
+            user.emailCode = null;
+            user.emailCodeExpiresAt = null;
             this.users.push()
-            return { ...user, jwt_token };
+            if (expired || user.locked) return null;
+            const jwt_token = jwt.sign({ _id: user._id, version: user.jwt_version }, this.JWT_SECRET_KEY, { ...this.JWT_OPTIONS, algorithm: 'HS256' });
+            return { ...sanitizeUser(user), jwt_token };
         } catch (error) {
             console.error(error)
             return undefined
@@ -203,7 +218,7 @@ class Authenticator {
         try {
             const user = this.users.find(u => u._id === userId);
             if (!user) return null;
-            return user
+            return sanitizeUser(user)
         } catch (error) {
             console.error(error)
             return undefined
@@ -221,7 +236,7 @@ class Authenticator {
         try {
             const user = this.users.find(u => u[searchType] === value);
             if (!user) return null;
-            return user
+            return sanitizeUser(user)
         } catch (error) {
             console.error(error)
             return undefined
@@ -230,12 +245,12 @@ class Authenticator {
 
     setCustomInfo(userId, key, value) {
         try {
+            if (typeof key !== 'string' || PROTECTED_FIELDS.has(key)) return null;
             const userIndex = this.users.findIndex(u => u._id === userId);
-            if (userIndex !== -1) {
-                this.users[userIndex][key] = value;
-            }
+            if (userIndex === -1) return null;
+            this.users[userIndex][key] = value;
             this.users.push()
-            return this.users[userIndex]
+            return sanitizeUser(this.users[userIndex])
         } catch (error) {
             console.error(error)
             return undefined
@@ -250,14 +265,13 @@ class Authenticator {
      */
     async verifyToken(token) {
         try {
-            if (jwt.verify(token, this.JWT_SECRET_KEY, this.JWT_OPTIONS)) {
-                let jwt_token = jwt.decode(token);
-                let user = await this.getInfoFromUser(jwt_token._id)
-                return (user.jwt_version === jwt_token.version) ? this.getInfoFromUser(jwt_token._id) : false;
-            }
+            if (typeof token !== 'string' || !token) return false;
+            const payload = jwt.verify(token, this.JWT_SECRET_KEY, { algorithms: ['HS256'] });
+            const user = this.users.find(u => u._id === payload._id);
+            if (!user || user.locked || user.jwt_version !== payload.version) return false;
+            return sanitizeUser(user);
         } catch (error) {
-            console.error(error)
-            return undefined
+            return false
         }
     }
     /**
@@ -291,6 +305,7 @@ class Authenticator {
      */
     async resetPassword(userId, newPassword) {
         try {
+            if (typeof newPassword !== 'string' || !newPassword) return this.PASSWORD_IS_REQUIRED;
             const user = this.users.find(u => u._id === userId);
             if (!user) return null;
             user.password = await bcrypt.hash(newPassword, this.rounds);
@@ -301,7 +316,7 @@ class Authenticator {
             }
             this.users.push()
 
-            return user;
+            return sanitizeUser(user);
         } catch (error) {
             console.error(error)
             return undefined
@@ -324,7 +339,7 @@ class Authenticator {
             }
             this.users.push()
 
-            return user;
+            return sanitizeUser(user);
         } catch (error) {
             console.error(error)
             return undefined
@@ -346,7 +361,7 @@ class Authenticator {
             }
             this.users.push()
 
-            return user;
+            return sanitizeUser(user);
         } catch (error) {
             console.error(error)
             return undefined
@@ -368,7 +383,7 @@ class Authenticator {
                 this.users[userIndex].loginAttempts = 0;
             }
             this.users.push()
-            return user;
+            return sanitizeUser(user);
         } catch (error) {
             console.error(error)
             return undefined
@@ -415,7 +430,7 @@ class Authenticator {
             }
             this.users.push()
 
-            return user;
+            const returned = sanitizeUser(user); returned.secret2FA = false; returned.qrCode = false; return returned;
         } catch (error) {
             console.error(error)
             return undefined
@@ -448,7 +463,7 @@ class Authenticator {
                 user.qrCode = qrCode
             }
             this.users.push()
-            return user;
+            const returned = sanitizeUser(user, { includeSecret: true }); returned.qrCode = qrCode; return returned;
         } catch (error) {
             console.error(error)
             return undefined
@@ -506,7 +521,7 @@ class Authenticator {
             if (!user) {
                 return false;
             }
-            return user
+            return sanitizeUser(user)
         } catch (err) {
             console.error(err)
             return false
